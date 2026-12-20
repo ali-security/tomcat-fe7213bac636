@@ -1,0 +1,192 @@
+# Build-and-pack, plus the test suite as one job per connector. The test job runs the
+# steps of upstream's .travis.yml on GitHub Actions: x64 runner, upstream's x64 JDK
+# (AdoptOpenJDK 8u242), Ant 1.10.9, tomcat-native 1.2.25, the same build.properties.
+name: seal-build
+
+on:
+  workflow_dispatch:
+
+env:
+  JDK_URL: "https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u242-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u242b08.tar.gz"
+  OPENSSL_VERSION: "1.1.1w"
+  TCNATIVE_VERSION: "1.2.25"
+  TCNATIVE_SHA512: "e121c0a18c51b5f952833df44c3a0add1f9a6e1b61e300abbafa0bc7e8f32296e64c9f81e9ad7389c1bd24abc40739e4726a56158d08e33b7ef00e5fa8a1d33d"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+      - name: Install Ant 1.10.14
+        run: |
+          # archive.apache.org is sometimes slow enough to reset a single long transfer, so resume and retry
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsSL -C - --connect-timeout 30 -o "$RUNNER_TEMP/apache-ant-1.10.14-bin.tar.gz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz && break
+            echo "Ant download attempt $attempt failed, retrying"
+            sleep 10
+          done
+          tar xzf "$RUNNER_TEMP/apache-ant-1.10.14-bin.tar.gz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.14" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-1.10.14/bin" >> "$GITHUB_PATH"
+      - name: Build embed jars
+        run: |
+          java -version
+          ant -version
+          ant -noinput package embed-jars
+          mkdir -p dist
+          cp output/embed/tomcat-embed-core.jar dist/tomcat-embed-core-9.0.39.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core
+          path: dist/tomcat-embed-core-9.0.39.jar
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [nio, nio2, apr]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install JDK 8u242 and Ant 1.10.9 (as upstream .travis.yml on x64)
+        run: |
+          get() { curl -fsSL --retry 12 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$1" "$2"; }
+          get "$RUNNER_TEMP/jdk.tgz" "$JDK_URL"
+          tar xzf "$RUNNER_TEMP/jdk.tgz" -C "$RUNNER_TEMP" && mv "$RUNNER_TEMP"/jdk8* "$RUNNER_TEMP/jdk"
+          get "$RUNNER_TEMP/ant.tgz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.9-bin.tar.gz
+          tar xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.9" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/apache-ant-1.10.9/bin" >> "$GITHUB_PATH"
+      # Travis (bionic) linked tomcat-native against the system OpenSSL 1.1.1. The runner has
+      # OpenSSL 3, which tomcat-native 1.2.25 does not support, so build 1.1.1 here.
+      - name: Build OpenSSL ${{ env.OPENSSL_VERSION }} and tomcat-native ${{ env.TCNATIVE_VERSION }}
+        run: |
+          java -version
+          sudo apt-get update -q
+          sudo apt-get install -y -q libapr1-dev build-essential
+          get() { curl -fsSL --retry 12 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$1" "$2"; }
+          O="$RUNNER_TEMP/openssl"
+          get "$RUNNER_TEMP/openssl.tgz" "https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar xzf "$RUNNER_TEMP/openssl.tgz" -C "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}" && ./config --prefix="$O" --openssldir="$O/ssl" shared -Wl,-rpath,"$O/lib" > /dev/null && make -j"$(nproc)" > /dev/null 2>&1 && make install_sw install_ssldirs > /dev/null 2>&1)
+          "$O/bin/openssl" version
+          get "$RUNNER_TEMP/tcn.tgz" "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz"
+          echo "${TCNATIVE_SHA512}  $RUNNER_TEMP/tcn.tgz" | sha512sum -c -
+          tar xzf "$RUNNER_TEMP/tcn.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tomcat-native-${TCNATIVE_VERSION}-src/native"
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$O" \
+            --prefix="$RUNNER_TEMP/tcnative" LDFLAGS="-Wl,-rpath,$O/lib" > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+          ls -l "$RUNNER_TEMP/tcnative/lib"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/tcnative/lib:$O/lib" >> "$GITHUB_ENV"
+          # makeTestCerts.sh must use 1.1.1 too: OpenSSL 3 writes PKCS12 with PBES2/AES,
+          # which keytool of JDK 8u242 cannot read.
+          echo "$O/bin" >> "$GITHUB_PATH"
+      - name: Configure build.properties (${{ matrix.connector }}), as .travis.yml
+        run: |
+          on() { [ "${{ matrix.connector }}" = "$1" ] && echo true || echo false; }
+          yes | cp build.properties.default build.properties
+          {
+            echo
+            echo "test.threads=4"
+            echo "test.relaxTiming=true"
+            echo "test.excludePerformance=true"
+            echo "test.openssl.path=/dev/null/openssl"
+            echo "test.apr.loc=$RUNNER_TEMP/tcnative/lib"
+            echo "execute.test.nio=$(on nio)"
+            echo "execute.test.nio2=$(on nio2)"
+            echo "execute.test.apr=$(on apr)"
+          } >> build.properties
+          tail -n 9 build.properties
+          openssl version
+          bash ./.travis/makeTestCerts.sh
+      - name: Test (${{ matrix.connector }})
+        run: |
+          ant -q clean
+          ./.travis/antTest.sh
+      - name: Show the failed tests
+        if: failure()
+        run: |
+          tail -n 5000 test-failures.log || true
+          tail -n 300 ant-test.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs-${{ matrix.connector }}
+          path: |
+            ant-test.log
+            test-failures.log
+            output/build/logs/
+          if-no-files-found: ignore
+
+  # The release is built and tested on JDK 8 above. The CVE-2024-56337 patch adds Java 12-20 and Java 21
+  # specific code (Jre12Compat), and a writable DirResourceSet refuses to start when it misbehaves, so run
+  # the suites that exercise it on newer JDKs. The tree is compiled with JDK 8 (compile.release=8, like the
+  # release) and the compiled tests run on the matrix JDK; the full suite is not run here, as in 9.0.30+sp2p2.
+  test-jdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["11", "17", "21"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      # Installed last, so JAVA_HOME (and therefore Ant and javac) is JDK 8; the matrix JDK is JAVA_HOME_<n>_X64.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Install Ant 1.10.14
+        run: |
+          curl -fsSL --retry 12 --retry-delay 30 --retry-max-time 900 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/ant.tgz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz
+          tar -xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.14" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-1.10.14/bin" >> "$GITHUB_PATH"
+
+      # `deploy` builds output/build/webapps, which TestTomcat loads.
+      - name: Compile the tree and its tests on JDK 8
+        run: |
+          echo "base.path=$RUNNER_TEMP/tomcat-build-libs" > build.properties
+          ant -version
+          java -version
+          ant -noinput test-compile deploy
+
+      - name: Test on JDK ${{ matrix.java }} (webresources, startup, compat and servlets suites)
+        run: |
+          JAVA_BIN="$(printenv "JAVA_HOME_${{ matrix.java }}_X64")/bin/java"
+          "$JAVA_BIN" -version
+          OPENS=""
+          if [ "${{ matrix.java }}" -ge 17 ]; then
+            # The module opens that catalina.sh adds (with the CVE-2024-56337 patch); without them a web application cannot be stopped on JDK 17+.
+            OPENS="--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED"
+          fi
+          L="$RUNNER_TEMP/tomcat-build-libs"
+          CP="output/classes:output/testclasses:webapps/examples/WEB-INF/classes:$L/junit-4.13/junit-4.13.jar:$L/hamcrest-2.2/hamcrest-2.2.jar:$L/easymock-4.2/easymock-4.2.jar:$L/cglib-3.3.0/cglib-nodep-3.3.0.jar:$L/objenesis-3.1/objenesis-3.1.jar:$L/ecj-4.15/ecj-4.15.jar"
+          classes=$(cd output/testclasses && find org/apache/catalina/webresources org/apache/catalina/startup org/apache/tomcat/util/compat org/apache/catalina/servlets -name 'Test*.class' ! -name '*$*' ! -name 'TestAbstract*' ! -name 'Tester*' ! -name '*Performance.class' | sed 's#/#.#g; s#\.class$##' | sort)
+          echo "test classes: $(echo $classes | wc -w)"
+          mkdir -p output/test-tmp
+          "$JAVA_BIN" $OPENS -Dfile.encoding=UTF-8 -Dtomcat.test.temp="$PWD/output/test-tmp" -Dtomcat.test.basedir="$PWD" -Dtomcat.test.tomcatbuild=output/build -Dtomcat.test.protocol=org.apache.coyote.http11.Http11NioProtocol -Dtomcat.test.reports=output/build/logs -Dtomcat.test.accesslog=false -cp "$CP" org.junit.runner.JUnitCore $classes 2>&1 | tee jdk-test.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Test summary (JDK ${{ matrix.java }})
+        if: always()
+        run: |
+          echo "JDKTOTALS jdk=${{ matrix.java }} $(grep -E '^(OK \(|Tests run:)' jdk-test.log | tail -1)"
