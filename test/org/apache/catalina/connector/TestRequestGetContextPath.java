@@ -265,6 +265,22 @@ public class TestRequestGetContextPath {
     }
 
 
+    /*
+     * A long run of '/' in the request URI must not create a candidate for the
+     * context path for every '/' with each candidate then being normalized.
+     * The request URI is kept below the default maximum header size.
+     */
+    @Test(timeout = 20000)
+    public void testGetContextPathManySlashes() {
+        StringBuilder contextPath = new StringBuilder("/a");
+        for (int i = 0; i < 7000; i++) {
+            contextPath.append('/');
+        }
+        contextPath.append('b');
+        doTestGetContextPath("/a/b", contextPath + "/c", contextPath.toString());
+    }
+
+
     private static void doTestGetContextPath(String canonicalContextPath, String requestUri, String expected,
             String encodedSolidusHandling) {
         Connector connector = new Connector();
