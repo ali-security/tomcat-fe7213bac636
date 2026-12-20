@@ -178,11 +178,57 @@ public class TestLoadBalancerDrainingValve {
         runValve("DIS", false, true, true, "foo=bar");
     }
 
+    @Test
+    public void testDisabledInvalidSessionRedirectLocation() throws Exception {
+        // Pairs of requested URI and the expected redirect location (excluding
+        // any query string)
+        String[][] requestURIs = new String[][] {
+                { "/test/path", "/test/path" },
+                // Multiple leading slashes must be collapsed else the redirect
+                // would be to another host
+                { "//test/path", "/test/path" },
+                { "///test/path", "/test/path" },
+                { "//evil.com/path", "/evil.com/path" },
+                { "///evil.com", "/evil.com" },
+                { "//", "/" },
+                // Browsers treat \ as / so leading backslashes must be
+                // collapsed too
+                { "/\\evil.com/path", "/evil.com/path" },
+                { "\\/evil.com/path", "/evil.com/path" },
+                { "//\\\\evil.com", "/evil.com" },
+                { "\\\\evil.com", "/evil.com" },
+                { "/;JSESSIONID=x/\\evil.com", "/evil.com" },
+                // Removing the session ID path parameter must not create
+                // multiple leading slashes
+                { "/;JSESSIONID=x/evil.com", "/evil.com" },
+                { "/;JSESSIONID=x//evil.com/p", "/evil.com/p" },
+                { "//;JSESSIONID=x/evil.com", "/evil.com" },
+                // Only the session ID path parameter should be removed
+                { "/normal/path;JSESSIONID=abc", "/normal/path" },
+                { "/test;JSESSIONID=abc/path", "/test/path" },
+                { "/test;JSESSIONID=abc;foo=bar/path", "/test;foo=bar/path" } };
+        for (String[] requestURI : requestURIs) {
+            for (String queryString : new String[] { null, "foo=bar" }) {
+                runValve("DIS", false, false, false, queryString, requestURI[0], requestURI[1]);
+            }
+        }
+    }
+
     private void runValve(String jkActivation,
                           boolean validSessionId,
                           boolean expectInvokeNext,
                           boolean enableIgnore,
                           String queryString) throws Exception {
+        runValve(jkActivation, validSessionId, expectInvokeNext, enableIgnore, queryString, "/test/path", "/test/path");
+    }
+
+    private void runValve(String jkActivation,
+                          boolean validSessionId,
+                          boolean expectInvokeNext,
+                          boolean enableIgnore,
+                          String queryString,
+                          String requestURI,
+                          String expectedRequestURI) throws Exception {
         IMocksControl control = EasyMock.createControl();
         ServletContext servletContext = control.createMock(ServletContext.class);
         Context ctx = control.createMock(Context.class);
@@ -191,7 +237,6 @@ public class TestLoadBalancerDrainingValve {
 
         String sessionCookieName = "JSESSIONID";
         String sessionId = "cafebabe";
-        String requestURI = "/test/path";
         SessionCookieConfig cookieConfig = new CookieConfig();
         cookieConfig.setDomain("example.com");
         cookieConfig.setName(sessionCookieName);
@@ -241,10 +286,10 @@ public class TestLoadBalancerDrainingValve {
                 // These two lines just mean EasyMock.expect(response.addCookie) but for a void method
                 response.addCookie(expectedCookie);
                 EasyMock.expect(ctx.getSessionCookieName()).andReturn(sessionCookieName); // Indirect call
-                String expectedRequestURI = requestURI;
+                String expectedLocation = expectedRequestURI;
                 if(null != queryString)
-                    expectedRequestURI = expectedRequestURI + '?' + queryString;
-                response.setHeader("Location", expectedRequestURI);
+                    expectedLocation = expectedLocation + '?' + queryString;
+                response.setHeader("Location", expectedLocation);
                 response.setStatus(307);
             }
         }
