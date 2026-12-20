@@ -64,6 +64,19 @@ public class TestHttp2Sni extends Http2TestBase {
 
 
     @Test
+    public void testAbsoluteAuthority() throws Exception {
+        doTestAuthority("localhost.", true, true);
+    }
+
+
+    // The trailing dot can't be used to bypass the check
+    @Test
+    public void testAbsoluteAuthorityWithDifferentSslHostConfig() throws Exception {
+        doTestAuthority("foobar.", true, false);
+    }
+
+
+    @Test
     public void testAuthorityWithDifferentSslHostConfigStrictSniDisabled() throws Exception {
         doTestAuthority("foobar", false, true);
     }

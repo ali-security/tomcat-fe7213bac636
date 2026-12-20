@@ -117,6 +117,59 @@ public class TestAbstractEndpointSni {
     }
 
 
+    /**
+     * Virtual host names are not case sensitive so a protocol host name that
+     * only differs from the name of a SSLHostConfig in case must not be able to
+     * use the default SSLHostConfig.
+     */
+    @Test
+    public void testProtocolHostNameCaseDoesNotBypass() {
+        AbstractEndpoint<?,?> endpoint = createEndpoint(true);
+        addSslHostConfig(endpoint, "localhost");
+        addSslHostConfig(endpoint, "foobar");
+
+        Assert.assertFalse(endpoint.checkSni(null, "FOOBAR"));
+        Assert.assertFalse(endpoint.checkSni(null, "FooBar"));
+        Assert.assertFalse(endpoint.checkSni("localhost", "FOOBAR"));
+        Assert.assertTrue(endpoint.checkSni("foobar", "FOOBAR"));
+    }
+
+
+    /**
+     * Both host names are converted to lower case before the SSLHostConfig is
+     * looked up.
+     */
+    @Test
+    public void testSniHostNameCase() {
+        AbstractEndpoint<?,?> endpoint = createEndpoint(true);
+        addSslHostConfig(endpoint, "localhost");
+        addSslHostConfig(endpoint, "foobar");
+
+        Assert.assertFalse(endpoint.checkSni("FOOBAR", "unknown"));
+        Assert.assertFalse(endpoint.checkSni("FooBar", "localhost"));
+        Assert.assertTrue(endpoint.checkSni("FooBar", "fOObAR"));
+    }
+
+
+    /**
+     * Absolute host names (with a trailing dot) are the same host as the
+     * relative host name.
+     */
+    @Test
+    public void testAbsoluteProtocolHostName() {
+        AbstractEndpoint<?,?> endpoint = createEndpoint(true);
+        addSslHostConfig(endpoint, "localhost");
+        addSslHostConfig(endpoint, "foobar");
+
+        Assert.assertTrue(endpoint.checkSni("localhost", "localhost."));
+        Assert.assertTrue(endpoint.checkSni("localhost", "LocalHost."));
+        // But the trailing dot can't be used to bypass the check
+        Assert.assertFalse(endpoint.checkSni("localhost", "foobar."));
+        Assert.assertFalse(endpoint.checkSni(null, "foobar."));
+        Assert.assertFalse(endpoint.checkSni(null, "FooBar."));
+    }
+
+
     @Test
     public void testSameSslHostConfigIsAllowed() {
         AbstractEndpoint<?,?> endpoint = createEndpoint(true);
